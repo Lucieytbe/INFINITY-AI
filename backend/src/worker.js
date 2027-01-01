@@ -1,6 +1,8 @@
 // INFINITY AI — backend cloud indépendant (Cloudflare Worker ou Node via ../node/server.mjs)
-// Aucune clé secrète dans ce fichier : OPENROUTER_API_KEY vient des secrets de l'hébergeur.
-const VERSION = "1.0.0";
+// Aucune clé secrète dans ce fichier : la clé OpenRouter vient du secret
+// OPENROUTER_API_KEY de l'hébergeur, ou de la connexion OAuth /setup
+// (clé alors stockée côté serveur en KV, jamais exposée à l'app).
+const VERSION = "1.1.0";
 const DEFAULT_MODELS = {
   1: "liquid/lfm-3-1.7b:free",
   2: "google/gemma-4-26b-a4b-it:free",
@@ -97,6 +99,60 @@ const userKey = (email) => "user:" + encodeURIComponent(email);
 const convPrefix = (email) => "conv:" + encodeURIComponent(email) + ":";
 const usageKey = (email) => "usage:" + encodeURIComponent(email) + ":" + new Date().toISOString().slice(0, 10);
 
+async function apiKey(env) {
+  if (env.OPENROUTER_API_KEY) return env.OPENROUTER_API_KEY;
+  return (await env.INFINITY_KV.get("sys:openrouter-key")) || null;
+}
+function htmlPage(title, body) {
+  return new Response(
+    `<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
+    `<title>${title}</title><body style="font-family:sans-serif;background:#0b0b12;color:#fff;` +
+    `display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0">` +
+    `<main style="max-width:420px;padding:24px;text-align:center">${body}</main></body></html>`,
+    { headers: { "content-type": "text/html; charset=utf-8", "x-content-type-options": "nosniff" } });
+}
+// Connexion OpenRouter en 1 clic (OAuth PKCE officiel, aucun copier-coller de clé).
+// Autorisée uniquement tant qu'aucune clé n'est configurée : ensuite verrouillée.
+async function handleSetup(env, url) {
+  if (await apiKey(env))
+    return htmlPage("INFINITY AI", "<h1>✅ Déjà configuré</h1><p>INFINITY AI est connecté à OpenRouter. Ouvre l'application et discute.</p>");
+  if (url.pathname === "/setup") {
+    return htmlPage("INFINITY AI — connexion",
+      "<h1>INFINITY AI</h1><p>Dernière étape : connecte ton compte OpenRouter. " +
+      "La clé sera créée et gardée côté serveur, tu n'as rien à copier.</p>" +
+      '<p><a href="/setup/start" style="display:inline-block;background:#6c5cff;color:#fff;' +
+      'padding:14px 28px;border-radius:12px;text-decoration:none;font-weight:bold">Connecter OpenRouter</a></p>');
+  }
+  if (url.pathname === "/setup/start") {
+    const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
+    const challenge = b64url(await crypto.subtle.digest("SHA-256", enc.encode(verifier)));
+    await env.INFINITY_KV.put("sys:oauth-verifier",
+      JSON.stringify({ verifier, exp: Date.now() + 10 * 60000 }));
+    const auth = "https://openrouter.ai/auth?callback_url=" +
+      encodeURIComponent(url.origin + "/setup/callback") +
+      "&code_challenge=" + challenge + "&code_challenge_method=S256";
+    return Response.redirect(auth, 302);
+  }
+  if (url.pathname === "/setup/callback") {
+    const code = url.searchParams.get("code");
+    const raw = await env.INFINITY_KV.get("sys:oauth-verifier");
+    if (!code || !raw) return htmlPage("INFINITY AI", "<h1>❌ Lien expiré</h1><p><a href=\"/setup\" style=\"color:#9d8fff\">Recommencer</a></p>");
+    const { verifier, exp } = JSON.parse(raw);
+    if (Date.now() > exp) return htmlPage("INFINITY AI", "<h1>❌ Lien expiré</h1><p><a href=\"/setup\" style=\"color:#9d8fff\">Recommencer</a></p>");
+    const res = await fetch("https://openrouter.ai/api/v1/auth/keys", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code, code_verifier: verifier, code_challenge_method: "S256" }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.key)
+      return htmlPage("INFINITY AI", "<h1>❌ Échec de connexion</h1><p><a href=\"/setup\" style=\"color:#9d8fff\">Réessayer</a></p>");
+    await env.INFINITY_KV.put("sys:openrouter-key", data.key);
+    await env.INFINITY_KV.delete("sys:oauth-verifier");
+    return htmlPage("INFINITY AI", "<h1>✅ Connecté !</h1><p>INFINITY AI est prêt. Ouvre l'application, crée ton compte et discute.</p>");
+  }
+  return null;
+}
+
 async function usageToday(env, email) {
   return parseInt((await env.INFINITY_KV.get(usageKey(email))) || "0", 10) || 0;
 }
@@ -121,8 +177,9 @@ async function handleChat(env, email, body) {
   const message = typeof body.message === "string" ? body.message.trim() : "";
   if (!message) return json({ error: "Message vide." }, 400);
   if (message.length > 8000) return json({ error: "Message trop long (8000 caractères max)." }, 400);
-  if (!env.OPENROUTER_API_KEY)
-    return json({ error: "Serveur non configuré : secret OPENROUTER_API_KEY manquant côté hébergeur." }, 503);
+  const key = await apiKey(env);
+  if (!key)
+    return json({ error: "Serveur non configuré : connecte OpenRouter via /setup côté serveur." }, 503);
   const limit = dailyLimit(env);
   const used = await usageToday(env, email);
   if (used >= limit)
@@ -153,7 +210,7 @@ async function handleChat(env, email, body) {
     return fetch(base + "/chat/completions", {
       method: "POST",
       headers: {
-        authorization: "Bearer " + env.OPENROUTER_API_KEY,
+        authorization: "Bearer " + key,
         "content-type": "application/json",
         "http-referer": "https://github.com/Lucieytbe/INFINITY-AI",
         "x-title": "INFINITY AI",
@@ -242,9 +299,13 @@ export default {
     const path = url.pathname;
     if (request.method === "OPTIONS") return new Response(null, { headers: cors() });
     try {
+      if (path.startsWith("/setup") && request.method === "GET") {
+        const r = await handleSetup(env, url);
+        if (r) return r;
+      }
       if (path === "/health" && request.method === "GET") {
         const m = models(env);
-        return json({ ok: true, version: VERSION, configured: !!env.OPENROUTER_API_KEY,
+        return json({ ok: true, version: VERSION, configured: !!(await apiKey(env)),
           levels: [1, 2, 3, 4, 5].map((i) => ({ level: i, name: LEVEL_NAMES[i], model: m[i] })) });
       }
       if ((path === "/auth/register" || path === "/auth/login") && request.method === "POST") {
