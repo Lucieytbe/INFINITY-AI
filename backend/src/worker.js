@@ -196,10 +196,12 @@ async function handleChat(env, email, body) {
   if (!(level >= 0 && level <= 5)) level = 0;
   if (level === 0) level = autoLevel(message);
   const hasImage = attachments.some((a) => a.kind === "image");
-  // Image jointe = modèle vision gratuit (omni), quel que soit le niveau choisi.
-  const model = hasImage
-    ? (env.MODEL_VISION || DEFAULT_MODELS[3])
-    : models(env)[level];
+  // Image jointe = modèles vision gratuits vérifiés au catalogue OpenRouter
+  // (input_modalities image), quel que soit le niveau choisi.
+  const VISION_MODELS = [env.MODEL_VISION, "particle-ai/particle-1:free",
+    "nvidia/nemotron-3.5-super-vl:free", "google/gemma-4-31b-it:free",
+    DEFAULT_MODELS[3], DEFAULT_MODELS[2]].filter(Boolean);
+  const model = hasImage ? VISION_MODELS[0] : models(env)[level];
 
   let conv = null;
   if (body.conversationId) {
@@ -248,7 +250,7 @@ async function handleChat(env, email, body) {
     upstream = await call(model);
     // Image : chaîne de modèles vision gratuits si le premier est saturé (503/429).
     if (hasImage && !upstream.ok) {
-      for (const alt of [DEFAULT_MODELS[2], DEFAULT_MODELS[4], DEFAULT_MODELS[5]]) {
+      for (const alt of VISION_MODELS.slice(1)) {
         if (alt === model) continue;
         upstream = await call(alt);
         if (upstream.ok) { usedModel = alt; break; }
