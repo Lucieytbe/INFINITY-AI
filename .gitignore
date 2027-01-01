@@ -1,0 +1,11 @@
+local.properties
+.gradle/
+build/
+app/build/
+data.json
+.env
+*.keystore
+*.jks
+node_modules/
+.wrangler/
+INFINITY-AI.apk

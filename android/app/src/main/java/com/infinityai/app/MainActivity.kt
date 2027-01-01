@@ -1,0 +1,457 @@
+package com.infinityai.app
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.text.InputType
+import android.util.Base64
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.*
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * INFINITY AI — client Android ultra-léger.
+ * Aucun modèle IA sur le téléphone : tout passe par le backend cloud (URL modifiable).
+ * Zéro dépendance externe : framework Android uniquement.
+ */
+class MainActivity : Activity() {
+    private val prefs by lazy { getSharedPreferences("infinity", MODE_PRIVATE) }
+    private var serverUrl: String
+        get() = prefs.getString("server", DEFAULT_SERVER) ?: DEFAULT_SERVER
+        set(v) = prefs.edit().putString("server", v.trimEnd('/')).apply()
+    private var token: String?
+        get() = SecureStore.read(this, "token")
+        set(v) { if (v == null) SecureStore.clear(this, "token") else SecureStore.save(this, "token", v) }
+
+    private var level = 0 // 0 = Auto, 1..5
+    private var conversationId: String? = null
+    private var streaming = false
+    @Volatile private var currentConn: HttpURLConnection? = null
+
+    private lateinit var messagesBox: LinearLayout
+    private lateinit var scroll: ScrollView
+    private lateinit var input: EditText
+    private lateinit var sendBtn: Button
+    private lateinit var usageLabel: TextView
+    private lateinit var levelButtons: List<Button>
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun bg(color: Int, radius: Int = 14): GradientDrawable =
+        GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
+    private fun text(s: String, size: Float = 16f, color: Int = Color.WHITE, bold: Boolean = false) =
+        TextView(this).apply {
+            text = s; textSize = size; setTextColor(color)
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+        }
+    private fun button(s: String, color: Int = ACCENT): Button = Button(this).apply {
+        text = s; setTextColor(Color.WHITE); background = bg(color, 12)
+        setPadding(dp(14), dp(8), dp(14), dp(8)); isAllCaps = false
+    }
+    private fun field(hint: String, password: Boolean = false): EditText = EditText(this).apply {
+        this.hint = hint; setHintTextColor(0xFF8A90A6.toInt()); setTextColor(Color.WHITE)
+        background = bg(SURFACE, 12); setPadding(dp(14), dp(12), dp(14), dp(12))
+        if (password) inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+    }
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (token != null) showChat() else showLogin()
+    }
+
+    // ---------- Écran connexion ----------
+    private fun showLogin() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setBackgroundColor(BG)
+            setPadding(dp(24), dp(48), dp(24), dp(24)); gravity = Gravity.CENTER_HORIZONTAL
+        }
+        root.addView(text("∞", 64f, ACCENT, true).apply { gravity = Gravity.CENTER })
+        root.addView(text("INFINITY AI", 30f, Color.WHITE, true).apply { gravity = Gravity.CENTER })
+        root.addView(text("5 niveaux d'intelligence, zéro modèle sur ton téléphone.\nTout est dans le cloud, l'app reste ultra-légère.",
+            14f, MUTED).apply { gravity = Gravity.CENTER; setPadding(0, dp(8), 0, dp(28)) })
+        val email = field("Adresse e-mail").apply { inputType = InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS }
+        val password = field("Mot de passe (8 caractères min)", true)
+        val status = text("", 14f, 0xFFFF7A7A.toInt()).apply { setPadding(0, dp(10), 0, 0) }
+        root.addView(email, matchWrap())
+        root.addView(password, matchWrap().apply { topMargin = dp(12) })
+        fun auth(path: String) {
+            status.text = "Connexion au serveur…"
+            Thread {
+                try {
+                    val r = api("POST", path, JSONObject()
+                        .put("email", email.text.toString().trim())
+                        .put("password", password.text.toString()), auth = false)
+                    token = r.getString("token")
+                    runOnUiThread { showChat() }
+                } catch (e: Exception) {
+                    runOnUiThread { status.text = friendly(e) }
+                }
+            }.start()
+        }
+        root.addView(button("Se connecter").apply { setOnClickListener { auth("/auth/login") } },
+            matchWrap().apply { topMargin = dp(20) })
+        root.addView(button("Créer un compte", SURFACE).apply { setOnClickListener { auth("/auth/register") } },
+            matchWrap().apply { topMargin = dp(10) })
+        root.addView(button("⚙ Serveur : $serverUrl", BG).apply {
+            setTextColor(MUTED); textSize = 12f
+            setOnClickListener { editServer { showLogin() } }
+        }, matchWrap().apply { topMargin = dp(18) })
+        root.addView(status)
+        setContentView(ScrollView(this).apply { setBackgroundColor(BG); addView(root) })
+    }
+
+    private fun matchWrap() = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+
+    private fun editServer(after: () -> Unit) {
+        val f = field("URL du serveur").apply { setText(serverUrl) }
+        AlertDialog.Builder(this).setTitle("Serveur INFINITY AI")
+            .setMessage("Adresse de ton backend (indépendant, migrable).")
+            .setView(f)
+            .setPositiveButton("Enregistrer") { _, _ ->
+                val v = f.text.toString().trim()
+                if (v.startsWith("https://") || v.startsWith("http://")) { serverUrl = v; after() }
+                else toast("URL invalide (https://…)")
+            }
+            .setNegativeButton("Annuler", null).show()
+    }
+
+    // ---------- Écran chat ----------
+    private fun showChat() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setBackgroundColor(BG)
+        }
+        // En-tête
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(12), dp(8), dp(4))
+        }
+        header.addView(text("∞ INFINITY AI", 20f, Color.WHITE, true),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        usageLabel = text("", 12f, MUTED)
+        header.addView(usageLabel)
+        header.addView(button("☰", BG).apply { textSize = 20f; setOnClickListener { menu() } })
+        root.addView(header)
+
+        // Sélecteur de niveau
+        val levelsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; setPadding(dp(12), dp(6), dp(12), dp(6))
+        }
+        val names = listOf("Auto", "1 Rapide", "2", "3", "4", "5 Max")
+        levelButtons = names.mapIndexed { i, name ->
+            button(name, SURFACE).apply {
+                textSize = 13f
+                setOnClickListener { level = i; paintLevels() }
+                levelsRow.addView(this, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { marginEnd = dp(6) })
+            }
+        }
+        root.addView(levelsRow)
+        paintLevels()
+
+        // Messages
+        messagesBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(8), dp(14), dp(8))
+        }
+        scroll = ScrollView(this).apply { addView(messagesBox) }
+        root.addView(scroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        addBubble("Salut ! Choisis un niveau (ou laisse Auto) et pose ta question.\n" +
+            "Niveau 1 = rapide, niveau 5 = intelligence maximale disponible.", false)
+
+        // Saisie
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM
+            setPadding(dp(12), dp(6), dp(12), dp(12))
+        }
+        input = field("Écris ton message…").apply {
+            maxLines = 5; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        }
+        inputRow.addView(input, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            .apply { marginEnd = dp(8) })
+        sendBtn = button("Envoyer").apply { setOnClickListener { if (streaming) stopStream() else send() } }
+        inputRow.addView(sendBtn)
+        root.addView(inputRow)
+        setContentView(root)
+        refreshUsage()
+    }
+
+    private fun paintLevels() {
+        levelButtons.forEachIndexed { i, b ->
+            b.background = bg(if (i == level) ACCENT else SURFACE, 12)
+        }
+    }
+
+    private fun addBubble(content: String, mine: Boolean): TextView {
+        val tv = text(content, 15f).apply {
+            setTextIsSelectable(true)
+            background = bg(if (mine) ACCENT else SURFACE, 16)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        val lp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            gravity = if (mine) Gravity.END else Gravity.START
+            topMargin = dp(6)
+            if (mine) marginStart = dp(48) else marginEnd = dp(48)
+        }
+        messagesBox.addView(tv, lp)
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        return tv
+    }
+
+    private fun send() {
+        val message = input.text.toString().trim()
+        if (message.isEmpty()) return
+        input.setText("")
+        addBubble(message, true)
+        val answer = addBubble("…", false)
+        streaming = true
+        sendBtn.text = "Stop"
+        Thread {
+            var full = ""
+            try {
+                val body = JSONObject().put("level", level).put("message", message)
+                conversationId?.let { body.put("conversationId", it) }
+                val conn = openConn("POST", "/chat", auth = true)
+                currentConn = conn
+                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                if (conn.responseCode !in 200..299) {
+                    val err = conn.errorStream?.bufferedReader()?.readText() ?: ""
+                    throw ApiException(conn.responseCode, parseError(err))
+                }
+                BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        val ev = SseParser.parseLine(line) ?: continue
+                        when (ev.type) {
+                            "meta" -> conversationId = ev.fields["conversationId"] ?: conversationId
+                            "delta" -> {
+                                full += ev.fields["text"] ?: ""
+                                val snapshot = full
+                                runOnUiThread {
+                                    answer.text = snapshot
+                                    scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+                                }
+                            }
+                            "error" -> throw ApiException(0, ev.fields["message"] ?: "Erreur du modèle.")
+                            "done" -> {
+                                val used = ev.fields["requestsToday"]; val limit = ev.fields["limitPerDay"]
+                                if (used != null && limit != null)
+                                    runOnUiThread { usageLabel.text = "$used/$limit aujourd'hui  " }
+                            }
+                        }
+                    }
+                }
+                if (full.isEmpty()) runOnUiThread { answer.text = "(réponse vide du modèle)" }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    answer.text = if (full.isNotEmpty()) full + "\n\n⚠ " + friendly(e) else "⚠ " + friendly(e)
+                    if (e is ApiException && e.code == 401) { token = null; showLogin() }
+                }
+            } finally {
+                streaming = false; currentConn = null
+                runOnUiThread { sendBtn.text = "Envoyer" }
+            }
+        }.start()
+    }
+
+    private fun stopStream() {
+        try { currentConn?.disconnect() } catch (_: Exception) {}
+    }
+
+    private fun refreshUsage() {
+        Thread {
+            try {
+                val r = api("GET", "/usage", null)
+                runOnUiThread {
+                    usageLabel.text = "${r.optInt("requestsToday")}/${r.optInt("limitPerDay")} aujourd'hui  "
+                }
+            } catch (_: Exception) { /* indicateur optionnel */ }
+        }.start()
+    }
+
+    // ---------- Menu / historique / paramètres ----------
+    private fun menu() {
+        val items = arrayOf("＋ Nouvelle conversation", "🕘 Historique (cloud)",
+            "⬇ Exporter mes données", "⚙ Serveur", "ℹ À propos", "🚪 Déconnexion", "🗑 Supprimer mon compte")
+        AlertDialog.Builder(this).setTitle("INFINITY AI").setItems(items) { _, which ->
+            when (which) {
+                0 -> { conversationId = null; showChat() }
+                1 -> history()
+                2 -> exportData()
+                3 -> editServer { refreshUsage() }
+                4 -> AlertDialog.Builder(this).setTitle("À propos")
+                    .setMessage("INFINITY AI 1.0.0\n\nAucun modèle IA n'est installé sur ton téléphone : " +
+                        "l'intelligence tourne sur ton backend cloud, les conversations y sont sauvegardées " +
+                        "et supprimables. Niveaux 1 (rapide) à 5 (max), ou Auto.\n\n" +
+                        "Produit indépendant : code sur ton GitHub, backend migrable, aucun service Muse requis.")
+                    .setPositiveButton("OK", null).show()
+                5 -> { token = null; conversationId = null; showLogin() }
+                6 -> AlertDialog.Builder(this).setTitle("Supprimer mon compte ?")
+                    .setMessage("Toutes tes conversations cloud seront définitivement supprimées.")
+                    .setPositiveButton("Supprimer") { _, _ ->
+                        Thread {
+                            try { api("DELETE", "/account", null) } catch (_: Exception) {}
+                            runOnUiThread { token = null; conversationId = null; showLogin(); toast("Compte supprimé.") }
+                        }.start()
+                    }.setNegativeButton("Annuler", null).show()
+            }
+        }.show()
+    }
+
+    private fun history() {
+        Thread {
+            try {
+                val r = api("GET", "/conversations", null)
+                val arr = r.optJSONArray("conversations")
+                val titles = mutableListOf<String>(); val ids = mutableListOf<String>()
+                if (arr != null) for (i in 0 until arr.length()) {
+                    val c = arr.getJSONObject(i)
+                    titles.add(c.optString("title", "Conversation")); ids.add(c.getString("id"))
+                }
+                runOnUiThread {
+                    if (titles.isEmpty()) { toast("Aucune conversation sauvegardée."); return@runOnUiThread }
+                    AlertDialog.Builder(this).setTitle("Historique — appui long = supprimer")
+                        .setItems(titles.toTypedArray()) { _, i -> loadConversation(ids[i]) }
+                        .setNeutralButton("Supprimer…") { _, _ ->
+                            AlertDialog.Builder(this).setTitle("Supprimer laquelle ?")
+                                .setItems(titles.toTypedArray()) { _, i ->
+                                    Thread {
+                                        try { api("DELETE", "/conversations/" + ids[i], null) } catch (_: Exception) {}
+                                        runOnUiThread { toast("Conversation supprimée.") }
+                                    }.start()
+                                }.show()
+                        }.show()
+                }
+            } catch (e: Exception) { runOnUiThread { toast(friendly(e)) } }
+        }.start()
+    }
+
+    private fun loadConversation(id: String) {
+        Thread {
+            try {
+                val conv = api("GET", "/conversations/$id", null).getJSONObject("conversation")
+                runOnUiThread {
+                    conversationId = id
+                    messagesBox.removeAllViews()
+                    val msgs = conv.optJSONArray("messages")
+                    if (msgs != null) for (i in 0 until msgs.length()) {
+                        val m = msgs.getJSONObject(i)
+                        addBubble(m.optString("content"), m.optString("role") == "user")
+                    }
+                    if (msgs == null || msgs.length() == 0) addBubble("(conversation vide)", false)
+                }
+            } catch (e: Exception) { runOnUiThread { toast(friendly(e)) } }
+        }.start()
+    }
+
+    private fun exportData() {
+        Thread {
+            try {
+                val data = api("GET", "/export", null).toString(2)
+                runOnUiThread {
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/json"
+                        putExtra(Intent.EXTRA_SUBJECT, "infinity-ai-export.json")
+                        putExtra(Intent.EXTRA_TEXT, data)
+                    }
+                    startActivity(Intent.createChooser(intent, "Exporter mes données"))
+                }
+            } catch (e: Exception) { runOnUiThread { toast(friendly(e)) } }
+        }.start()
+    }
+
+    // ---------- Réseau ----------
+    class ApiException(val code: Int, message: String) : Exception(message)
+
+    private fun parseError(body: String): String = try {
+        JSONObject(body).optString("error", "Erreur du serveur.")
+    } catch (_: Exception) { "Erreur du serveur." }
+
+    private fun friendly(e: Exception): String = when {
+        e is ApiException -> e.message ?: "Erreur."
+        e is java.net.UnknownHostException || e is java.net.ConnectException ->
+            "Serveur injoignable ($serverUrl). Vérifie ta connexion ou l'URL du serveur."
+        e is java.net.SocketTimeoutException -> "Le serveur met trop de temps à répondre. Réessaie."
+        else -> "Erreur : " + (e.message ?: e.javaClass.simpleName)
+    }
+
+    private fun openConn(method: String, path: String, auth: Boolean): HttpURLConnection {
+        val conn = URL(serverUrl + path).openConnection() as HttpURLConnection
+        conn.requestMethod = method
+        conn.connectTimeout = 15000
+        conn.readTimeout = 180000
+        conn.setRequestProperty("Content-Type", "application/json")
+        if (auth) token?.let { conn.setRequestProperty("Authorization", "Bearer $it") }
+        if (method == "POST") conn.doOutput = true
+        return conn
+    }
+
+    private fun api(method: String, path: String, body: JSONObject?, auth: Boolean = true): JSONObject {
+        val conn = openConn(method, path, auth)
+        if (body != null) conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val text = stream?.bufferedReader(Charsets.UTF_8)?.readText() ?: "{}"
+        if (code !in 200..299) throw ApiException(code, parseError(text))
+        return JSONObject(text)
+    }
+
+    companion object {
+        const val DEFAULT_SERVER = "https://infinity-ai.bah200882.workers.dev"
+        val BG = 0xFF0B0E1A.toInt()
+        val SURFACE = 0xFF1A1F33.toInt()
+        val ACCENT = 0xFF7C5CFF.toInt()
+        val MUTED = 0xFF8A90A6.toInt()
+    }
+}
+
+/** Stockage chiffré du token via AndroidKeyStore (AES-GCM), sans librairie. */
+object SecureStore {
+    private const val ALIAS = "infinity_token_key"
+    private fun key(): javax.crypto.SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(KeyGenParameterSpec.Builder(ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256).build())
+        return gen.generateKey()
+    }
+    fun save(activity: Activity, name: String, value: String) {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        val data = cipher.iv + cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+        activity.getSharedPreferences("infinity_secure", Activity.MODE_PRIVATE).edit()
+            .putString(name, Base64.encodeToString(data, Base64.NO_WRAP)).apply()
+    }
+    fun read(activity: Activity, name: String): String? = try {
+        val raw = activity.getSharedPreferences("infinity_secure", Activity.MODE_PRIVATE)
+            .getString(name, null) ?: return null
+        val data = Base64.decode(raw, Base64.NO_WRAP)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, data.copyOfRange(0, 12)))
+        String(cipher.doFinal(data.copyOfRange(12, data.size)), Charsets.UTF_8)
+    } catch (_: Exception) { null }
+    fun clear(activity: Activity, name: String) {
+        activity.getSharedPreferences("infinity_secure", Activity.MODE_PRIVATE).edit().remove(name).apply()
+    }
+}

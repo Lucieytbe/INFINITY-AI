@@ -1,0 +1,13 @@
+name = "infinity-ai"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+
+# 1) Crée un namespace KV nommé INFINITY_KV dans Cloudflare (Workers > KV).
+# 2) Remplace l'id ci-dessous par celui affiché par Cloudflare.
+[[kv_namespaces]]
+binding = "INFINITY_KV"
+id = "REMPLACER_PAR_ID_KV"
+
+# Secret à ajouter dans Cloudflare (jamais dans ce fichier) :
+#   OPENROUTER_API_KEY  ->  wrangler secret put OPENROUTER_API_KEY
+# Variables optionnelles : DAILY_LIMIT, MODEL_L1 ... MODEL_L5, JWT_SECRET.
