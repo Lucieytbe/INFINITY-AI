@@ -2,7 +2,7 @@
 // Aucune clé secrète dans ce fichier : la clé OpenRouter vient du secret
 // OPENROUTER_API_KEY de l'hébergeur, ou de la connexion OAuth /setup
 // (clé alors stockée côté serveur en KV, jamais exposée à l'app).
-const VERSION = "1.2.0";
+const VERSION = "1.3.0";
 const DEFAULT_MODELS = {
   1: "liquid/lfm-3-1.7b:free",
   2: "google/gemma-4-26b-a4b-it:free",
@@ -215,6 +215,46 @@ async function handleChat(env, email, body) {
   const storedMessage = (attachments.length
     ? attachments.map((a) => "📎 " + a.name).join("\n") + (message ? "\n" + message : "")
     : message);
+  // Génération d'image gratuite (Pollinations, sans clé) : « génère/dessine/crée
+  // une image de… » ou /image … . Limites du gratuit : 1 à la fois, attente entre
+  // chaque, petit logo. Pas d'édition img2img gratuite vérifiée.
+  const wantsImage = /^\/image\b/i.test(message) ||
+    /\b(génère|genere|crée|cree|dessine|fabrique)\b[^.]{0,40}\b(image|photo|dessin|logo|illustration|affiche)\b/i.test(message);
+  if (wantsImage && !hasImage) {
+    const prompt = message.replace(/^\/image\s*/i, "").slice(0, 500) || "une belle image";
+    const seed = Math.floor(Math.random() * 1000000);
+    let imgRes;
+    try {
+      imgRes = await fetch("https://image.pollinations.ai/prompt/" +
+        encodeURIComponent(prompt) + "?width=768&height=768&seed=" + seed);
+    } catch { imgRes = null; }
+    if (!imgRes || !imgRes.ok)
+      return json({ error: "Génération d'image gratuite saturée pour le moment. Réessaie dans une minute." }, 502);
+    const bytes = new Uint8Array(await imgRes.arrayBuffer());
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 8192)
+      bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    const dataUrl = "data:image/jpeg;base64," + btoa(bin);
+    await env.INFINITY_KV.put(usageKey(email), String(used + 1));
+    conv.messages.push({ role: "user", content: storedMessage, level, model: "pollinations/sana", ts: Date.now() });
+    conv.messages.push({ role: "assistant", content: "🎨 Image générée : " + prompt,
+      level, model: "pollinations/sana", ts: Date.now() });
+    conv.updatedAt = Date.now();
+    await env.INFINITY_KV.put(convPrefix(email) + conv.id, JSON.stringify(conv));
+    const stream = new ReadableStream({
+      start(controller) {
+        const send = (o) => controller.enqueue(enc.encode("data: " + JSON.stringify(o) + "\n\n"));
+        send({ type: "meta", conversationId: conv.id, level, model: "pollinations/sana" });
+        send({ type: "delta", text: "🎨 Voici ton image (génération gratuite, petit logo inclus) :" });
+        send({ type: "image", data: dataUrl });
+        send({ type: "done", usage: { requestsToday: used + 1, limitPerDay: limit } });
+        controller.close();
+      },
+    });
+    return new Response(stream, {
+      headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", ...cors() },
+    });
+  }
   // Contenu réel envoyé au modèle : texte + fichiers texte + images (vision).
   let userText = message || "Analyse la pièce jointe.";
   for (const a of attachments.filter((x) => x.kind === "text"))

@@ -359,6 +359,39 @@ class MainActivity : Activity() {
         return tv
     }
 
+    private fun addImageBubble(dataUrl: String) {
+        try {
+            val b64 = dataUrl.substringAfter("base64,", "")
+            val bytes = Base64.decode(b64, Base64.DEFAULT)
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return
+            val iv = ImageView(this).apply {
+                setImageBitmap(bmp); adjustViewBounds = true
+                background = bg(SURFACE, 16); setPadding(dp(6), dp(6), dp(6), dp(6))
+                setOnLongClickListener {
+                    try {
+                        val name = "infinity-" + System.currentTimeMillis() + ".jpg"
+                        val values = android.content.ContentValues().apply {
+                            put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name)
+                            put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                            put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "Pictures/INFINITY AI")
+                        }
+                        val uri = contentResolver.insert(
+                            android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                        if (uri != null) contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                        toast("Image enregistrée dans Pictures/INFINITY AI")
+                    } catch (e: Exception) { toast("Enregistrement impossible.") }
+                    true
+                }
+            }
+            val lp = LinearLayout.LayoutParams(dp(260), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.START; topMargin = dp(6)
+            }
+            messagesBox.addView(iv, lp)
+            addBubble("Appui long sur l'image pour l'enregistrer.", false)
+            scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        } catch (_: Exception) { /* image illisible ignorée */ }
+    }
+
     private fun send() {
         val message = input.text.toString().trim()
         if (message.isEmpty() && attachments.isEmpty()) return
@@ -401,6 +434,10 @@ class MainActivity : Activity() {
                                     answer.text = snapshot
                                     scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
                                 }
+                            }
+                            "image" -> {
+                                val dataUrl = ev.fields["data"] ?: ""
+                                runOnUiThread { addImageBubble(dataUrl) }
                             }
                             "error" -> throw ApiException(0, ev.fields["message"] ?: "Erreur du modèle.")
                             "done" -> {
