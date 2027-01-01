@@ -246,6 +246,14 @@ async function handleChat(env, email, body) {
   let usedModel = model;
   try {
     upstream = await call(model);
+    // Image : chaîne de modèles vision gratuits si le premier est saturé (503/429).
+    if (hasImage && !upstream.ok) {
+      for (const alt of [DEFAULT_MODELS[2], DEFAULT_MODELS[4], DEFAULT_MODELS[5]]) {
+        if (alt === model) continue;
+        upstream = await call(alt);
+        if (upstream.ok) { usedModel = alt; break; }
+      }
+    }
     // Bascule automatique avant le début du stream : 429 / 404 / 5xx.
     if (!upstream.ok && (upstream.status === 429 || upstream.status === 404 || upstream.status >= 500)
         && model !== FALLBACK_MODEL && !hasImage) {
