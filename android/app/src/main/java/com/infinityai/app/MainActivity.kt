@@ -208,7 +208,13 @@ class MainActivity : Activity() {
         val attachBtn = button("+", SURFACE).apply {
             textSize = 22f; maxLines = 1
             setPadding(dp(4), dp(4), dp(4), dp(4))
-            setOnClickListener { pickFiles() }
+            setOnClickListener {
+                AlertDialog.Builder(this@MainActivity).setTitle("Ajouter")
+                    .setItems(arrayOf("📎 Joindre image / fichier / vidéo",
+                        "🖌 Modifier une image (flouter un visage…)")) { _, which ->
+                        if (which == 0) pickFiles() else pickImageToEdit()
+                    }.show()
+            }
         }
         inputRow.addView(attachBtn, LinearLayout.LayoutParams(dp(48), dp(48))
             .apply { marginEnd = dp(8) })
@@ -246,9 +252,33 @@ class MainActivity : Activity() {
         startActivityForResult(intent, 42)
     }
 
+    private fun pickImageToEdit() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE); type = "image/*"
+        }
+        startActivityForResult(intent, 43)
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 43 && resultCode == RESULT_OK && data?.data != null) {
+            val uri = data.data!!
+            Thread {
+                try {
+                    val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                        ?: throw Exception("image illisible")
+                    val maxSide = 1600
+                    val scale = minOf(1f, maxSide.toFloat() / maxOf(bmp.width, bmp.height))
+                    val scaled = if (scale < 1f) Bitmap.createScaledBitmap(
+                        bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true) else bmp
+                    runOnUiThread { showEditor(scaled.copy(Bitmap.Config.ARGB_8888, true), fileName(uri)) }
+                } catch (e: Exception) {
+                    runOnUiThread { toast("Image illisible.") }
+                }
+            }.start()
+            return
+        }
         if (requestCode != 42 || resultCode != RESULT_OK || data == null) return
         val uris = mutableListOf<Uri>()
         data.clipData?.let { for (i in 0 until it.itemCount) uris.add(it.getItemAt(i).uri) }
@@ -357,6 +387,136 @@ class MainActivity : Activity() {
         messagesBox.addView(tv, lp)
         scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
         return tv
+    }
+
+    // ---------- Éditeur d'image local (flou / pixelisation / noir) ----------
+    inner class EditorView(var bmp: Bitmap) : View(this@MainActivity) {
+        var sel: android.graphics.RectF? = null
+        private var startX = 0f; private var startY = 0f
+        private val paint = android.graphics.Paint().apply {
+            color = ACCENT; style = android.graphics.Paint.Style.STROKE; strokeWidth = dp(3).toFloat()
+        }
+        fun imageRect(): android.graphics.RectF {
+            val scale = minOf(width.toFloat() / bmp.width, height.toFloat() / bmp.height)
+            val w = bmp.width * scale; val h = bmp.height * scale
+            return android.graphics.RectF((width - w) / 2, (height - h) / 2,
+                (width + w) / 2, (height + h) / 2)
+        }
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            canvas.drawColor(BG)
+            canvas.drawBitmap(bmp, null, imageRect(), null)
+            sel?.let { canvas.drawRect(it, paint) }
+        }
+        override fun onTouchEvent(e: android.view.MotionEvent): Boolean {
+            when (e.action) {
+                android.view.MotionEvent.ACTION_DOWN -> { startX = e.x; startY = e.y; sel = null }
+                android.view.MotionEvent.ACTION_MOVE, android.view.MotionEvent.ACTION_UP ->
+                    sel = android.graphics.RectF(minOf(startX, e.x), minOf(startY, e.y),
+                        maxOf(startX, e.x), maxOf(startY, e.y))
+            }
+            invalidate(); return true
+        }
+        fun selectedBitmapRect(): android.graphics.Rect? {
+            val s = sel ?: return null
+            val r = imageRect()
+            val scale = bmp.width / r.width()
+            val left = ((s.left - r.left) * scale).toInt().coerceIn(0, bmp.width - 1)
+            val top = ((s.top - r.top) * scale).toInt().coerceIn(0, bmp.height - 1)
+            val right = ((s.right - r.left) * scale).toInt().coerceIn(left + 1, bmp.width)
+            val bottom = ((s.bottom - r.top) * scale).toInt().coerceIn(top + 1, bmp.height)
+            return android.graphics.Rect(left, top, right, bottom)
+        }
+    }
+
+    private fun showEditor(original: Bitmap, name: String) {
+        var current = original
+        var previous: Bitmap? = null
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setBackgroundColor(BG)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        root.addView(text("🖌 Modifier l'image", 20f, Color.WHITE, true))
+        root.addView(text("Trace un rectangle au doigt sur le visage (ou la zone), puis choisis l'effet. Tout se fait sur ton téléphone, rien n'est envoyé.",
+            13f, MUTED).apply { setPadding(0, dp(6), 0, dp(8)) })
+        val editor = EditorView(current)
+        root.addView(editor, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        fun applyEffect(kind: String) {
+            val rect = editor.selectedBitmapRect()
+            if (rect == null || rect.width() < 8 || rect.height() < 8) {
+                toast("Trace d'abord un rectangle sur la zone à cacher."); return
+            }
+            previous = current.copy(Bitmap.Config.ARGB_8888, true)
+            val out = current.copy(Bitmap.Config.ARGB_8888, true)
+            val canvas = android.graphics.Canvas(out)
+            when (kind) {
+                "noir" -> canvas.drawRect(rect, android.graphics.Paint().apply { color = Color.BLACK })
+                "pixel" -> {
+                    val small = Bitmap.createScaledBitmap(
+                        Bitmap.createBitmap(out, rect.left, rect.top, rect.width(), rect.height()),
+                        maxOf(4, rect.width() / 24), maxOf(4, rect.height() / 24), false)
+                    canvas.drawBitmap(small, null, rect,
+                        android.graphics.Paint().apply { isFilterBitmap = false })
+                }
+                else -> { // flou : réduction forte puis réagrandissement doux, répété
+                    var region = Bitmap.createBitmap(out, rect.left, rect.top, rect.width(), rect.height())
+                    repeat(3) {
+                        val tiny = Bitmap.createScaledBitmap(region,
+                            maxOf(4, rect.width() / 16), maxOf(4, rect.height() / 16), true)
+                        region = Bitmap.createScaledBitmap(tiny, rect.width(), rect.height(), true)
+                    }
+                    canvas.drawBitmap(region, rect.left.toFloat(), rect.top.toFloat(), null)
+                }
+            }
+            current = out; editor.bmp = out; editor.sel = null; editor.invalidate()
+        }
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(10), 0, 0) }
+        listOf("🌫 Flouter" to "flou", "▦ Pixeliser" to "pixel", "⬛ Noir" to "noir").forEach { (label, kind) ->
+            row1.addView(button(label, SURFACE).apply {
+                textSize = 13f; maxLines = 1; setPadding(dp(4), dp(8), dp(4), dp(8))
+                setOnClickListener { applyEffect(kind) }
+            }, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
+        }
+        row1.addView(button("↩ Annuler", SURFACE).apply {
+            textSize = 13f; maxLines = 1; setPadding(dp(4), dp(8), dp(4), dp(8))
+            setOnClickListener {
+                previous?.let { current = it; editor.bmp = it; editor.invalidate(); previous = null }
+            }
+        }, LinearLayout.LayoutParams(0, dp(48), 1f))
+        root.addView(row1)
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, 0) }
+        row2.addView(button("💾 Enregistrer", SURFACE).apply {
+            textSize = 13f; maxLines = 1; setPadding(dp(4), dp(8), dp(4), dp(8))
+            setOnClickListener {
+                try {
+                    val out = ByteArrayOutputStream()
+                    current.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                    val values = android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.Images.Media.DISPLAY_NAME,
+                            "infinity-modifie-" + System.currentTimeMillis() + ".jpg")
+                        put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                        put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "Pictures/INFINITY AI")
+                    }
+                    val uri = contentResolver.insert(
+                        android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    if (uri != null) contentResolver.openOutputStream(uri)?.use { it.write(out.toByteArray()) }
+                    toast("Image modifiée enregistrée dans Pictures/INFINITY AI")
+                } catch (e: Exception) { toast("Enregistrement impossible.") }
+            }
+        }, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
+        row2.addView(button("📎 Envoyer à l'IA").apply {
+            textSize = 13f; maxLines = 1; setPadding(dp(4), dp(8), dp(4), dp(8))
+            setOnClickListener {
+                attachments.add(Attachment(name, "image", bitmapToDataUrl(current)))
+                showChat(); toast("Image modifiée jointe au message.")
+            }
+        }, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
+        row2.addView(button("✕ Fermer", SURFACE).apply {
+            textSize = 13f; maxLines = 1; setPadding(dp(4), dp(8), dp(4), dp(8))
+            setOnClickListener { showChat() }
+        }, LinearLayout.LayoutParams(0, dp(48), 1f))
+        root.addView(row2)
+        setContentView(root)
     }
 
     private fun addImageBubble(dataUrl: String) {

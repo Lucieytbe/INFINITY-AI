@@ -73,3 +73,10 @@ extraite est envoyée ; pour un PDF, la première page ; les fichiers texte sont
 en clair (30 000 caractères max). Les pièces jointes ne sont pas stockées dans
 l'historique cloud (seul leur nom y reste). La modification d'image générative
 n'est pas incluse : aucun modèle d'édition d'image n'est gratuit sur OpenRouter.
+
+## Éditeur d'image local (v1.4.0)
+
+Bouton **+** → « Modifier une image » : trace un rectangle au doigt sur un visage
+ou une zone, puis **Flouter**, **Pixeliser** ou **Noir**, annulation possible,
+enregistrement dans Pictures/INFINITY AI ou envoi direct à l'IA. Traitement
+100 % sur le téléphone, aucune image envoyée pour l'édition.
