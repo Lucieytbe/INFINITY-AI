@@ -2,7 +2,7 @@
 // Aucune clé secrète dans ce fichier : la clé OpenRouter vient du secret
 // OPENROUTER_API_KEY de l'hébergeur, ou de la connexion OAuth /setup
 // (clé alors stockée côté serveur en KV, jamais exposée à l'app).
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
 const DEFAULT_MODELS = {
   1: "liquid/lfm-3-1.7b:free",
   2: "google/gemma-4-26b-a4b-it:free",
@@ -175,7 +175,14 @@ export function autoLevel(message) {
 
 async function handleChat(env, email, body) {
   const message = typeof body.message === "string" ? body.message.trim() : "";
-  if (!message) return json({ error: "Message vide." }, 400);
+  // Pièces jointes (bouton + de l'app) : images en data URL, fichiers texte en clair.
+  // Jamais stockées en base : seul leur nom reste dans l'historique.
+  const attachments = (Array.isArray(body.attachments) ? body.attachments : []).slice(0, 4)
+    .filter((a) => a && typeof a.name === "string" && typeof a.data === "string")
+    .map((a) => ({ name: a.name.slice(0, 120), kind: a.kind === "image" ? "image" : "text",
+      data: a.data.slice(0, a.kind === "image" ? 2500000 : 30000) }))
+    .filter((a) => a.kind !== "image" || a.data.startsWith("data:image/"));
+  if (!message && attachments.length === 0) return json({ error: "Message vide." }, 400);
   if (message.length > 8000) return json({ error: "Message trop long (8000 caractères max)." }, 400);
   const key = await apiKey(env);
   if (!key)
@@ -188,7 +195,11 @@ async function handleChat(env, email, body) {
   let level = parseInt(body.level ?? 0, 10);
   if (!(level >= 0 && level <= 5)) level = 0;
   if (level === 0) level = autoLevel(message);
-  const model = models(env)[level];
+  const hasImage = attachments.some((a) => a.kind === "image");
+  // Image jointe = modèle vision gratuit (omni), quel que soit le niveau choisi.
+  const model = hasImage
+    ? (env.MODEL_VISION || DEFAULT_MODELS[3])
+    : models(env)[level];
 
   let conv = null;
   if (body.conversationId) {
@@ -196,11 +207,24 @@ async function handleChat(env, email, body) {
     if (raw) conv = JSON.parse(raw);
   }
   if (!conv) {
-    conv = { id: crypto.randomUUID(), title: message.slice(0, 40), updatedAt: Date.now(), messages: [] };
+    conv = { id: crypto.randomUUID(),
+      title: (message || "📎 " + attachments[0].name).slice(0, 40), updatedAt: Date.now(), messages: [] };
   }
+  const storedMessage = (attachments.length
+    ? attachments.map((a) => "📎 " + a.name).join("\n") + (message ? "\n" + message : "")
+    : message);
+  // Contenu réel envoyé au modèle : texte + fichiers texte + images (vision).
+  let userText = message || "Analyse la pièce jointe.";
+  for (const a of attachments.filter((x) => x.kind === "text"))
+    userText += "\n\n--- Fichier joint : " + a.name + " ---\n" + a.data;
+  const userContent = hasImage
+    ? [{ type: "text", text: userText },
+       ...attachments.filter((x) => x.kind === "image")
+         .map((x) => ({ type: "image_url", image_url: { url: x.data } }))]
+    : userText;
   // Contexte envoyé au modèle : system + 20 derniers messages (nouveau inclus).
-  const history = [...conv.messages, { role: "user", content: message }]
-    .slice(-20).map((m) => ({ role: m.role, content: m.content }));
+  const history = [...conv.messages.slice(-19).map((m) => ({ role: m.role, content: m.content })),
+    { role: "user", content: userContent }];
   const payload = {
     model, stream: true,
     messages: [{ role: "system", content: SYSTEM_PROMPT }, ...history],
@@ -224,7 +248,7 @@ async function handleChat(env, email, body) {
     upstream = await call(model);
     // Bascule automatique avant le début du stream : 429 / 404 / 5xx.
     if (!upstream.ok && (upstream.status === 429 || upstream.status === 404 || upstream.status >= 500)
-        && model !== FALLBACK_MODEL) {
+        && model !== FALLBACK_MODEL && !hasImage) {
       upstream = await call(FALLBACK_MODEL);
       usedModel = FALLBACK_MODEL;
     }
@@ -277,7 +301,7 @@ async function handleChat(env, email, body) {
         return;
       }
       if (full) {
-        conv.messages.push({ role: "user", content: message, level, model: usedModel, ts: Date.now() });
+        conv.messages.push({ role: "user", content: storedMessage, level, model: usedModel, ts: Date.now() });
         conv.messages.push({ role: "assistant", content: full, level, model: usedModel, ts: Date.now() });
         conv.updatedAt = Date.now();
         await env.INFINITY_KV.put(convPrefix(email) + conv.id, JSON.stringify(conv));

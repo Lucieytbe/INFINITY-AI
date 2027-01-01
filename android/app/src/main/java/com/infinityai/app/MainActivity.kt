@@ -3,8 +3,14 @@ package com.infinityai.app
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.pdf.PdfRenderer
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.security.keystore.KeyGenParameterSpec
@@ -15,8 +21,10 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
@@ -50,6 +58,10 @@ class MainActivity : Activity() {
     private lateinit var sendBtn: Button
     private lateinit var usageLabel: TextView
     private lateinit var levelButtons: List<Button>
+    private lateinit var levelLabel: TextView
+    private lateinit var attachRow: LinearLayout
+    data class Attachment(val name: String, val kind: String, val data: String)
+    private val attachments = mutableListOf<Attachment>()
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun bg(color: Int, radius: Int = 14): GradientDrawable =
@@ -153,16 +165,21 @@ class MainActivity : Activity() {
         val levelsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; setPadding(dp(12), dp(6), dp(12), dp(6))
         }
-        val names = listOf("Auto", "1 Rapide", "2", "3", "4", "5 Max")
+        val names = listOf("Auto", "1", "2", "3", "4", "5")
         levelButtons = names.mapIndexed { i, name ->
             button(name, SURFACE).apply {
-                textSize = 13f
+                textSize = 14f; maxLines = 1
+                setPadding(dp(2), dp(8), dp(2), dp(8))
                 setOnClickListener { level = i; paintLevels() }
-                levelsRow.addView(this, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                    .apply { marginEnd = dp(6) })
+                levelsRow.addView(this, LinearLayout.LayoutParams(0, dp(44), 1f)
+                    .apply { if (i < names.size - 1) marginEnd = dp(6) })
             }
         }
         root.addView(levelsRow)
+        levelLabel = text("", 12f, MUTED).apply {
+            gravity = Gravity.CENTER; setPadding(0, 0, 0, dp(4))
+        }
+        root.addView(levelLabel)
         paintLevels()
 
         // Messages
@@ -175,11 +192,26 @@ class MainActivity : Activity() {
         addBubble("Salut ! Choisis un niveau (ou laisse Auto) et pose ta question.\n" +
             "Niveau 1 = rapide, niveau 5 = intelligence maximale disponible.", false)
 
-        // Saisie
+        // Pièces jointes choisies (chips supprimables)
+        attachRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(12), dp(2), dp(12), dp(2))
+        }
+        root.addView(attachRow)
+        paintAttachments()
+
+        // Saisie : bouton + (images, fichiers, vidéos) en bas à gauche
         val inputRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM
             setPadding(dp(12), dp(6), dp(12), dp(12))
         }
+        val attachBtn = button("+", SURFACE).apply {
+            textSize = 22f; maxLines = 1
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            setOnClickListener { pickFiles() }
+        }
+        inputRow.addView(attachBtn, LinearLayout.LayoutParams(dp(48), dp(48))
+            .apply { marginEnd = dp(8) })
         input = field("Écris ton message…").apply {
             maxLines = 5; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
         }
@@ -195,6 +227,118 @@ class MainActivity : Activity() {
     private fun paintLevels() {
         levelButtons.forEachIndexed { i, b ->
             b.background = bg(if (i == level) ACCENT else SURFACE, 12)
+        }
+        levelLabel.text = listOf("Auto — niveau choisi selon ta question",
+            "Niveau 1 — Rapide", "Niveau 2 — Équilibré", "Niveau 3 — Raisonnement",
+            "Niveau 4 — Avancé", "Niveau 5 — Max")[level]
+    }
+
+    // ---------- Pièces jointes ----------
+    private fun pickFiles() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES,
+                arrayOf("image/*", "video/*", "text/*", "application/pdf",
+                    "application/json", "application/octet-stream"))
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        startActivityForResult(intent, 42)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 42 || resultCode != RESULT_OK || data == null) return
+        val uris = mutableListOf<Uri>()
+        data.clipData?.let { for (i in 0 until it.itemCount) uris.add(it.getItemAt(i).uri) }
+        data.data?.let { if (uris.isEmpty()) uris.add(it) }
+        if (uris.isEmpty()) return
+        toast("Préparation de la pièce jointe…")
+        Thread {
+            for (uri in uris.take(4)) {
+                try {
+                    val att = readAttachment(uri)
+                    runOnUiThread {
+                        if (attachments.size < 4) { attachments.add(att); paintAttachments() }
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread { toast("Fichier non lisible : " + (e.message ?: "")) }
+                }
+            }
+        }.start()
+    }
+
+    private fun fileName(uri: Uri): String {
+        contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (i >= 0 && c.moveToFirst()) return c.getString(i) ?: "fichier"
+        }
+        return uri.lastPathSegment ?: "fichier"
+    }
+
+    private fun bitmapToDataUrl(bmp: Bitmap): String {
+        val maxSide = 1024
+        val scale = minOf(1f, maxSide.toFloat() / maxOf(bmp.width, bmp.height))
+        val scaled = if (scale < 1f)
+            Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true)
+        else bmp
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 80, out)
+        return "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+    }
+
+    private fun readAttachment(uri: Uri): Attachment {
+        val name = fileName(uri)
+        val mime = contentResolver.getType(uri) ?: ""
+        return when {
+            mime.startsWith("image/") -> {
+                val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                    ?: throw Exception("image illisible")
+                Attachment(name, "image", bitmapToDataUrl(bmp))
+            }
+            mime.startsWith("video/") -> {
+                // Image extraite de la vidéo : l'IA voit la scène, pas la vidéo entière.
+                val r = MediaMetadataRetriever()
+                r.setDataSource(this, uri)
+                val frame = r.getFrameAtTime(1000000) ?: r.frameAtTime
+                    ?: throw Exception("vidéo illisible")
+                r.release()
+                Attachment(name, "image", bitmapToDataUrl(frame))
+            }
+            mime == "application/pdf" -> {
+                val fd = contentResolver.openFileDescriptor(uri, "r")
+                    ?: throw Exception("PDF illisible")
+                val renderer = PdfRenderer(fd)
+                val page = renderer.openPage(0)
+                val w = 1024; val h = (1024f * page.height / page.width).toInt()
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                bmp.eraseColor(Color.WHITE)
+                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                page.close(); renderer.close(); fd.close()
+                Attachment(name, "image", bitmapToDataUrl(bmp))
+            }
+            else -> {
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw Exception("fichier illisible")
+                if (bytes.size > 200000) throw Exception("fichier trop gros (200 Ko max pour le texte)")
+                Attachment(name, "text", String(bytes, Charsets.UTF_8).take(30000))
+            }
+        }
+    }
+
+    private fun paintAttachments() {
+        if (!::attachRow.isInitialized) return
+        attachRow.removeAllViews()
+        attachments.forEachIndexed { i, a ->
+            val chip = button("📎 " + a.name.take(18) + "  ✕", SURFACE).apply {
+                textSize = 12f; maxLines = 1
+                setPadding(dp(10), dp(4), dp(10), dp(4))
+                setOnClickListener { attachments.removeAt(i); paintAttachments() }
+            }
+            attachRow.addView(chip, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { marginEnd = dp(6) })
         }
     }
 
@@ -217,9 +361,12 @@ class MainActivity : Activity() {
 
     private fun send() {
         val message = input.text.toString().trim()
-        if (message.isEmpty()) return
+        if (message.isEmpty() && attachments.isEmpty()) return
+        val sent = attachments.toList()
+        attachments.clear(); paintAttachments()
         input.setText("")
-        addBubble(message, true)
+        addBubble((sent.joinToString("\n") { "📎 " + it.name } +
+            if (message.isNotEmpty()) (if (sent.isEmpty()) "" else "\n") + message else "").trim(), true)
         val answer = addBubble("…", false)
         streaming = true
         sendBtn.text = "Stop"
@@ -227,6 +374,12 @@ class MainActivity : Activity() {
             var full = ""
             try {
                 val body = JSONObject().put("level", level).put("message", message)
+                if (sent.isNotEmpty()) {
+                    val arr = JSONArray()
+                    sent.forEach { arr.put(JSONObject().put("name", it.name)
+                        .put("kind", it.kind).put("data", it.data)) }
+                    body.put("attachments", arr)
+                }
                 conversationId?.let { body.put("conversationId", it) }
                 val conn = openConn("POST", "/chat", auth = true)
                 currentConn = conn
@@ -297,7 +450,7 @@ class MainActivity : Activity() {
                 2 -> exportData()
                 3 -> editServer { refreshUsage() }
                 4 -> AlertDialog.Builder(this).setTitle("À propos")
-                    .setMessage("INFINITY AI 1.0.0\n\nAucun modèle IA n'est installé sur ton téléphone : " +
+                    .setMessage("INFINITY AI 1.2.0\n\nAucun modèle IA n'est installé sur ton téléphone : " +
                         "l'intelligence tourne sur ton backend cloud, les conversations y sont sauvegardées " +
                         "et supprimables. Niveaux 1 (rapide) à 5 (max), ou Auto.\n\n" +
                         "Produit indépendant : code sur ton GitHub, backend migrable, aucun service Muse requis.")

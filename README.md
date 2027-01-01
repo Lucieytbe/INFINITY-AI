@@ -64,3 +64,12 @@ Téléphone (app ~1 Mo, aucun modèle) ──HTTPS──▶ Backend cloud ──
 - GitHub Actions compile l'APK à chaque push et publie une Release sur tag `v*`.
 
 Licence MIT.
+
+## Pièces jointes (v1.2.0)
+
+Bouton **+** en bas à gauche du chat : images, vidéos, PDF et fichiers texte.
+Les images sont analysées par un modèle vision gratuit ; pour une vidéo, une image
+extraite est envoyée ; pour un PDF, la première page ; les fichiers texte sont lus
+en clair (30 000 caractères max). Les pièces jointes ne sont pas stockées dans
+l'historique cloud (seul leur nom y reste). La modification d'image générative
+n'est pas incluse : aucun modèle d'édition d'image n'est gratuit sur OpenRouter.
